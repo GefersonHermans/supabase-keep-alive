@@ -2,23 +2,42 @@ name: Supabase keep-alive
 
 on:
   schedule:
-    - cron: "0 12 * * *"   # todo dia
+    - cron: "0 11,17,23 * * *"   # 8h, 14h e 20h de Brasília (o GitHub costuma atrasar)
   workflow_dispatch:
 
 jobs:
   ping:
     runs-on: ubuntu-latest
+    env:
+      BASE: ${{ secrets.SUPABASE_URL }}/rest/v1/keep_alive
+      KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
     steps:
-      - name: Escrita leve no banco
+      - name: Consulta, gravação e exclusão no banco
         run: |
-          status=$(curl -s -o /dev/null -w "%{http_code}" -X PATCH \
-            "${{ secrets.SUPABASE_URL }}/rest/v1/keep_alive?id=eq.1" \
-            -H "apikey: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}" \
-            -H "Content-Type: application/json" \
-            -H "Prefer: return=minimal" \
-            -d "{\"ultimo_ping\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}")
-          echo "HTTP $status"
-          if [ "$status" != "204" ] && [ "$status" != "200" ]; then
-            echo "Falha no ping ao Supabase"
-            exit 1
-          fi
+          req() {
+            metodo="$1"; alvo="$2"; corpo="$3"
+            if [ -n "$corpo" ]; then
+              status=$(curl -s -o /dev/null -w "%{http_code}" -X "$metodo" "$BASE$alvo" \
+                -H "apikey: $KEY" -H "Content-Type: application/json" \
+                -H "Prefer: return=minimal" -d "$corpo")
+            else
+              status=$(curl -s -o /dev/null -w "%{http_code}" -X "$metodo" "$BASE$alvo" \
+                -H "apikey: $KEY" -H "Prefer: return=minimal")
+            fi
+            echo "$metodo $alvo -> HTTP $status"
+            case "$status" in
+              200|201|204) ;;
+              *) echo "Falha no ping ao Supabase"; exit 1 ;;
+            esac
+          }
+
+          for i in 1 2 3; do
+            agora=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+            req GET "?select=id,ultimo_ping&limit=5"
+            req PATCH "?id=eq.1" "{\"ultimo_ping\":\"$agora\"}"
+            req DELETE "?id=eq.2"
+            req POST "" "{\"id\":2,\"ultimo_ping\":\"$agora\"}"
+            req GET "?id=eq.2&select=id"
+            req DELETE "?id=eq.2"
+            sleep 2
+          done

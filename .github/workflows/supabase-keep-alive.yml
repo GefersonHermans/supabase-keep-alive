@@ -2,35 +2,25 @@ name: Supabase keep-alive
 
 on:
   schedule:
-    - cron: "0 11,17,23 * * *"   # 8h, 14h e 20h de Brasília (o GitHub costuma atrasar)
+    - cron: "0 11,17,23 * * *"   # 8h, 14h e 20h de Brasília
   workflow_dispatch:
 
 jobs:
   ping:
     runs-on: ubuntu-latest
     env:
-      BASE: ${{ secrets.SUPABASE_URL }}/rest/v1/keep_alive
+      URL: ${{ secrets.SUPABASE_URL }}
       KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+      BASE: ${{ secrets.SUPABASE_URL }}/rest/v1/keep_alive
     steps:
-      - name: Consulta, gravação e exclusão no banco
+      - name: 1) Consulta, gravação e exclusão (tabela keep_alive)
         run: |
-          req() {
-            metodo="$1"; alvo="$2"; corpo="$3"
-            if [ -n "$corpo" ]; then
-              status=$(curl -s -o /dev/null -w "%{http_code}" -X "$metodo" "$BASE$alvo" \
-                -H "apikey: $KEY" -H "Content-Type: application/json" \
-                -H "Prefer: return=minimal" -d "$corpo")
-            else
-              status=$(curl -s -o /dev/null -w "%{http_code}" -X "$metodo" "$BASE$alvo" \
-                -H "apikey: $KEY" -H "Prefer: return=minimal")
-            fi
+          req() { metodo="$1"; alvo="$2"; corpo="$3"
+            if [ -n "$corpo" ]; then status=$(curl -s -o /dev/null -w "%{http_code}" -X "$metodo" "$BASE$alvo" -H "apikey: $KEY" -H "Content-Type: application/json" -H "Prefer: return=minimal" -d "$corpo")
+            else status=$(curl -s -o /dev/null -w "%{http_code}" -X "$metodo" "$BASE$alvo" -H "apikey: $KEY" -H "Prefer: return=minimal"); fi
             echo "$metodo $alvo -> HTTP $status"
-            case "$status" in
-              200|201|204) ;;
-              *) echo "Falha no ping ao Supabase"; exit 1 ;;
-            esac
+            case "$status" in 200|201|204) ;; *) echo "Falha no ping ao Supabase"; exit 1 ;; esac
           }
-
           for i in 1 2 3; do
             agora=$(date -u +%Y-%m-%dT%H:%M:%SZ)
             req GET "?select=id,ultimo_ping&limit=5"
@@ -41,3 +31,42 @@ jobs:
             req DELETE "?id=eq.2"
             sleep 2
           done
+
+      - name: 2) Login do usuário keepalive e leituras como o Olimpo
+        if: ${{ !cancelled() }}
+        env:
+          EMAIL: ${{ secrets.KEEPALIVE_EMAIL }}
+          SENHA: ${{ secrets.KEEPALIVE_SENHA }}
+        run: |
+          # Login pelo Auth (mesmo caminho do app)
+          corpo=$(jq -n --arg e "$EMAIL" --arg p "$SENHA" '{email:$e,password:$p}')
+          resp=$(curl -s -w "\n%{http_code}" -X POST "$URL/auth/v1/token?grant_type=password" \
+            -H "apikey: $KEY" -H "Content-Type: application/json" -d "$corpo")
+          status=$(echo "$resp" | tail -n1)
+          json=$(echo "$resp" | sed '$d')
+          echo "login -> HTTP $status"
+          if [ "$status" != "200" ]; then echo "Falha no login do keepalive"; exit 1; fi
+          TOKEN=$(echo "$json" | jq -r '.access_token')
+          echo "::add-mask::$TOKEN"
+
+          get() { alvo="$1"
+            st=$(curl -s -o /dev/null -w "%{http_code}" "$URL/rest/v1/$alvo" \
+              -H "apikey: $KEY" -H "Authorization: Bearer $TOKEN")
+            echo "GET $alvo -> HTTP $st"
+            if [ "$st" != "200" ]; then echo "Falha na leitura autenticada"; exit 1; fi
+          }
+
+          # 3 rodadas, como o polling do app (view de assinatura + tabelas reais)
+          for i in 1 2 3; do
+            get "olimpo_assinatura?select=*"
+            get "perfis?select=id,ativo&limit=5"
+            get "config?select=*&limit=5"
+            get "empresas?select=*&limit=5"
+            get "pessoas?select=*&limit=5"
+            sleep 2
+          done
+
+          # Encerra a sessão
+          st=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$URL/auth/v1/logout" \
+            -H "apikey: $KEY" -H "Authorization: Bearer $TOKEN")
+          echo "logout -> HTTP $st"
